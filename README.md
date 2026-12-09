@@ -70,6 +70,10 @@
 - **翻譯費用大概多少？** 依你選的模型與閱讀量而定。開啟「自動抽專有名詞」與「翻譯插圖裡的文字」會多一些請求；已翻過的段落不會重複計費。
 - **在電子紙上譯文太淡或字型怪？** 設定 →「電子紙」把螢幕類型設為電子紙（標線加粗、字重加重）；「譯文字型」可改明體、黑體或匯入自己的字型檔。
 
+## 自行建置
+
+`./gradlew assembleDebug` 就能編出 APK。翻譯提示詞不放在這個 repo：原始碼附的是簡化版範例 [app/prompts.sample.txt](app/prompts.sample.txt)，能編、能翻，但譯文品質不如 Release 的 APK。想用自己的提示詞，照範例的格式另寫一份，建置時加 `-Pnekoyakuss.prompts=/路徑/prompts.txt`，或在 `local.properties` 寫 `prompts.file=/路徑/prompts.txt`。
+
 ## 隱私
 
 本 App 沒有帳號、伺服器、廣告、分析或追蹤。API key、書架、名詞表、譯文快取只存在你的裝置上；譯文快取不存原文。詳見 [PRIVACY.md](PRIVACY.md)。

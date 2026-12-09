@@ -1,3 +1,5 @@
+import java.security.MessageDigest
+import java.util.Base64
 import java.util.Properties
 
 /**
@@ -12,6 +14,70 @@ val keystoreProps = Properties().apply {
 fun signingValue(key: String, env: String): String? =
     keystoreProps.getProperty(key)?.takeIf { it.isNotBlank() } ?: System.getenv(env)?.takeIf { it.isNotBlank() }
 val releaseStoreFile = signingValue("storeFile", "NEKOYAKU_KEYSTORE")
+
+/**
+ * 翻譯提示詞檔：完整版不在這個 repo 裡。依序找 -Pnekoyakuss.prompts、local.properties 的 prompts.file、
+ * 旁邊的 ../NekoYakuSS-private/prompts.txt；都沒有就用 app/prompts.sample.txt（簡化版，能編能翻）。
+ */
+val promptsFile: File = run {
+    val local = Properties().apply {
+        val f = rootProject.file("local.properties")
+        if (f.exists()) f.inputStream().use { load(it) }
+    }
+    val configured = (findProperty("nekoyakuss.prompts") as String?) ?: local.getProperty("prompts.file")
+    if (configured != null) {
+        // 明講了路徑卻找不到：直接報錯，不要默默退回簡化版
+        rootProject.file(configured).also { require(it.exists()) { "找不到提示詞檔：$it" } }
+    } else {
+        rootProject.file("../NekoYakuSS-private/prompts.txt").takeIf { it.exists() } ?: file("prompts.sample.txt")
+    }
+}
+
+/**
+ * 把提示詞檔編碼成 PromptData.kt：XOR 後轉 base64，不以明文進 APK（只擋得住隨手翻看）。
+ * 檔案格式：「===== 名稱」開始一段、「%%」開頭的行是註解；名稱必須跟 prompts.sample.txt 完全一樣。
+ */
+abstract class GeneratePrompts : DefaultTask() {
+    @get:InputFile abstract val source: RegularFileProperty
+    @get:InputFile abstract val sample: RegularFileProperty
+    @get:OutputDirectory abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun generate() {
+        fun sections(file: File): Map<String, String> {
+            val out = LinkedHashMap<String, MutableList<String>>()
+            var current: MutableList<String>? = null
+            file.readLines().filterNot { it.startsWith("%%") }.forEach { line ->
+                if (line.startsWith("===== ")) current = out.getOrPut(line.removePrefix("===== ").trim()) { mutableListOf() }
+                else current?.add(line) ?: require(line.isBlank()) { "${file.name}：第一個 ===== 之前有內容" }
+            }
+            return out.mapValues { it.value.joinToString("\n").trim('\n') }
+        }
+        val src = source.get().asFile
+        val prompts = sections(src)
+        val expected = sections(sample.get().asFile).keys
+        require(prompts.keys == expected) {
+            "${src.name} 的段落名稱跟 prompts.sample.txt 不一致：缺 ${expected - prompts.keys}、多 ${prompts.keys - expected}"
+        }
+        val bytes = groovy.json.JsonOutput.toJson(prompts).toByteArray()
+        val key = MessageDigest.getInstance("SHA-256").digest(bytes).copyOf(16)
+        val mixed = ByteArray(bytes.size) { (bytes[it].toInt() xor key[it % key.size].toInt()).toByte() }
+        // 一個字串常數最多 65535 位元組：切成幾段
+        val chunks = Base64.getEncoder().encodeToString(mixed).chunked(20000)
+        val dir = outputDir.get().asFile.resolve("com/nekoyaku/ss/ai").apply { mkdirs() }
+        dir.resolve("PromptData.kt").writeText(
+            "package com.nekoyaku.ss.ai\n\n/** 建置時由 generatePrompts 產生，不要手改。 */\ninternal object PromptData {\n" +
+                "    val KEY = byteArrayOf(${key.joinToString()})\n" +
+                "    val CHUNKS = listOf(\n${chunks.joinToString(",\n") { chunk -> "        \"$chunk\"" }},\n    )\n}\n",
+        )
+    }
+}
+val generatePrompts = tasks.register<GeneratePrompts>("generatePrompts") {
+    source.set(promptsFile)
+    sample.set(file("prompts.sample.txt"))
+    outputDir.set(layout.buildDirectory.dir("generated/prompts/kotlin"))
+}
+logger.lifecycle("翻譯提示詞：" + if (promptsFile.name == "prompts.sample.txt") "簡化版範例（app/prompts.sample.txt）" else "$promptsFile")
 
 plugins {
     alias(libs.plugins.android.application)
@@ -79,6 +145,11 @@ android {
         buildConfig = true
     }
 }
+
+// 產生的 PromptData.kt 跟著主程式一起編
+android.sourceSets.getByName("main").kotlin.srcDir(generatePrompts.flatMap { it.outputDir })
+tasks.matching { it.name.startsWith("ksp") || (it.name.startsWith("compile") && it.name.endsWith("Kotlin")) }
+    .configureEach { dependsOn(generatePrompts) }
 
 ksp {
     // Room schema 進版控：之後改資料表要寫 Migration，舊使用者升級才不會閃退
