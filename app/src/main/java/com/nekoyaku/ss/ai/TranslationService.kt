@@ -31,7 +31,17 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 /** AI 抽取的名詞候選。 */
-data class GlossaryCandidate(val term: String, val zh: String, val type: String)
+/**
+ * [gender]＝「男」「女」或空（只有人名有）。
+ * [genderFill]＝true：已在名詞表裡的人名補上性別（needGender 通道），不是新詞。
+ */
+data class GlossaryCandidate(
+    val term: String,
+    val zh: String,
+    val type: String,
+    val gender: String = "",
+    val genderFill: Boolean = false,
+)
 
 /** 模型有回覆，但內容不是可安全寫入快取的結構化翻譯。 */
 internal class TranslationFormatException(message: String, cause: Throwable? = null) :
@@ -455,6 +465,8 @@ class TranslationService {
         srcLang: String = "ko",
         tally: UsageTally? = null,
         stableKnown: Map<String, String>? = null,
+        /** 已在名詞表裡但還不知道性別的人名：出現在視窗裡的才問，模型有證據就回補。 */
+        needGender: Set<String> = emptySet(),
         onWindow: ((index: Int, total: Int) -> Unit)? = null,
     ): List<GlossaryCandidate> =
         withContext(Dispatchers.IO) {
@@ -468,19 +480,23 @@ class TranslationService {
             if (nWindows > 1) DebugLog.i("trans", "glossary 取樣 $nWindows 視窗（全文 ${full.length} 字）")
             val known = knownGlossary.toMutableMap()
             val out = mutableListOf<GlossaryCandidate>()
+            val pendingGender = needGender.toMutableSet()
             val step = if (nWindows == 1) 0 else (full.length - EXTRACT_WINDOW_CHARS).coerceAtLeast(0) / (nWindows - 1)
             for (w in 0 until nWindows) {
                 onWindow?.invoke(w + 1, nWindows)
                 val start = w * step
                 val text = full.substring(start, (start + EXTRACT_WINDOW_CHARS).coerceAtMost(full.length))
-                val cands = runCatching { extractGlossaryWindow(text, profile, known, bookNote, srcLang, tally, stableKnown) }
+                val askGender = pendingGender.filter(text::contains).take(MAX_NEED_GENDER)
+                val cands = runCatching { extractGlossaryWindow(text, profile, known, bookNote, srcLang, tally, stableKnown, askGender) }
                     .getOrElse { e ->
                         if (e is CancellationException) throw e
                         DebugLog.w("trans", "glossary 視窗 ${w + 1}/$nWindows 失敗（略過）：${e.message?.take(80)}")
                         emptyList()
                     }
                 cands.forEach { cnd ->
-                    if (!known.containsKey(cnd.term)) {
+                    if (cnd.term in askGender) {
+                        if (cnd.gender.isNotEmpty() && pendingGender.remove(cnd.term)) out.add(cnd.copy(genderFill = true))
+                    } else if (!known.containsKey(cnd.term)) {
                         known[cnd.term] = cnd.zh
                         out.add(cnd)
                     }
@@ -497,6 +513,7 @@ class TranslationService {
         srcLang: String = "ko",
         tally: UsageTally? = null,
         stableKnown: Map<String, String>? = null,
+        needGender: List<String> = emptyList(),
     ): List<GlossaryCandidate> =
         withContext(Dispatchers.IO) {
             val base = Prompts.fill(
@@ -505,6 +522,7 @@ class TranslationService {
                 "taiwanVocabRules" to TAIWAN_VOCAB_RULES,
                 "honorifics" to Prompts.forLang("extract.honorifics", srcLang),
                 "nickRule" to Prompts.forLang("extract.nickRule", srcLang),
+                "genderEvidence" to Prompts.forLang("extract.genderEvidence", srcLang),
             )
             // 本書背景設定（使用者提供）：讓建議譯名貼合題材領域（如棒球題材 커브→曲球）
             val note = bookNote?.trim()?.takeIf { it.isNotEmpty() }?.take(800)
@@ -521,6 +539,7 @@ class TranslationService {
                     if (stable.isNullOrEmpty()) knownGlossary else knownGlossary.filterKeys { it !in stableKnown.orEmpty() },
                 ),
                 novelText = text,
+                needGender = needGender,
             )
             // thinking 模型推理 token 算在上限內（2048 曾被吃光、截斷在陣列前——v0.1.31）；
             // 但 8192 會讓 Groq 小模型 413（max_tokens 算進請求配額）→ 起手 4096，
@@ -673,11 +692,9 @@ class TranslationService {
                     ?.trim()
                     ?.takeIf(ALLOWED_GLOSSARY_TYPES::contains)
                     ?: return@mapNotNull null
-                GlossaryCandidate(
-                    term = term,
-                    zh = zh,
-                    type = type,
-                )
+                val gender = o["g"]?.jsonPrimitive?.contentOrNull?.trim()
+                    ?.takeIf { type == "人名" && it in GENDERS }.orEmpty()
+                GlossaryCandidate(term = term, zh = zh, type = type, gender = gender)
             }.distinctBy { it.term }.take(MAX_GLOSSARY_CANDIDATES)
         } catch (e: Exception) {
             if (e is TranslationFormatException) throw e
@@ -1236,6 +1253,7 @@ class TranslationService {
     private data class GlossaryPayload(
         val knownGlossary: Map<String, String>,
         val novelText: String,
+        val needGender: List<String> = emptyList(),
     )
 
     @Serializable
@@ -1500,6 +1518,9 @@ class TranslationService {
                 line.substringBefore('=').trim() to line.substringAfter('=').trim()
             }
         }
+        /** 每個視窗最多問幾個人的性別（needGender 通道）。 */
+        const val MAX_NEED_GENDER = 15
+        val GENDERS = setOf("男", "女")
         val FORBIDDEN_GLOSSARY_MARKERS = listOf("\n", "\r", "\t", "[[", "]]", "{", "}", "<", ">", "://")
     }
 }

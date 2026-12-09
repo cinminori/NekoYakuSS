@@ -1,5 +1,6 @@
 package com.nekoyaku.ss.data.db
 
+import com.nekoyaku.ss.ai.GlossaryCandidate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -57,6 +58,35 @@ class GlossaryRepository(private val dao: NekoDao) {
     suspend fun addCandidates(items: List<GlossaryEntity>) =
         withContext(Dispatchers.IO) {
             dao.insertGlossaryCandidates(items.map { it.copy(bookId = resolve(it.bookId)) })
+        }
+
+    /** 已在名詞表裡、但備註還沒標性別的人名（抽詞時順便問）。 */
+    suspend fun needGender(bookId: String): Set<String> =
+        confirmedList(bookId).filter { it.type == "人名" && !hasGender(it.note) }.map { it.term }.toSet()
+
+    /**
+     * 收下抽詞結果：新詞照 [autoAdoptAsConfirmed] 入表，人名的性別寫在備註開頭；
+     * 性別補件只補備註沒標性別的人名、加在最前面，不動使用者寫的內容。回傳（新詞數, 補性別數）。
+     */
+    suspend fun adoptCandidates(bookId: String, cands: List<GlossaryCandidate>): Pair<Int, Int> =
+        withContext(Dispatchers.IO) {
+            val (fills, fresh) = cands.partition { it.genderFill }
+            val now = System.currentTimeMillis()
+            val added = autoAdoptAsConfirmed(
+                bookId,
+                fresh.map { GlossaryEntity(bookId, it.term, it.zh, it.gender, true, it.type, now) },
+            )
+            var filled = 0
+            if (fills.isNotEmpty()) {
+                val byTerm = dao.getConfirmedGlossary(resolve(bookId)).associateBy { it.term }
+                fills.forEach { f ->
+                    val e = byTerm[f.term] ?: return@forEach
+                    if (e.type != "人名" || hasGender(e.note)) return@forEach
+                    dao.upsertGlossary(e.copy(note = joinNote(f.gender, e.note), updatedAt = now))
+                    filled++
+                }
+            }
+            added to filled
         }
 
     /**
@@ -133,6 +163,10 @@ class GlossaryRepository(private val dao: NekoDao) {
 
     companion object {
         fun bookId(siteId: String, bookKey: String): String = "$siteId|$bookKey"
+        private val GENDER_PREFIX = Regex("^[男女](，|,|$)")
+        /** 備註開頭是「男」「女」＝已標性別（翻譯規則照這個寫他／她）。 */
+        fun hasGender(note: String) = GENDER_PREFIX.containsMatchIn(note.trim())
+        fun joinNote(gender: String, note: String) = listOf(gender, note.trim()).filter { it.isNotEmpty() }.joinToString("，")
         private val GLOSSARY_JSON = Json { ignoreUnknownKeys = true; prettyPrint = true; encodeDefaults = true }
     }
 }

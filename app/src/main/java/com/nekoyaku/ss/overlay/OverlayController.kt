@@ -11,7 +11,6 @@ import com.nekoyaku.ss.ai.NETWORK_ERROR_HINT
 import com.nekoyaku.ss.ai.TranslationService
 import com.nekoyaku.ss.ai.friendlyApiError
 import com.nekoyaku.ss.ai.UsageTally
-import com.nekoyaku.ss.data.db.GlossaryEntity
 import com.nekoyaku.ss.data.db.GlossaryRepository
 import com.nekoyaku.ss.net.Http
 import com.nekoyaku.ss.site.OverlaySite
@@ -845,8 +844,8 @@ class OverlayController(
         }.getOrDefault(emptyList())
     }
 
-    /** 抽名詞；回傳新增幾個詞（null＝沒做）。 */
-    private suspend fun extractGlossary(ch: Chapter, force: Boolean): Int? {
+    /** 抽名詞；回傳（新增幾個詞, 補上幾個人名的性別），null＝沒做。 */
+    private suspend fun extractGlossary(ch: Chapter, force: Boolean): Pair<Int, Int>? {
         val profile = app.aiProfileStore.selected ?: return null
         val all = collectPage()
         if (all.isEmpty()) return null
@@ -861,17 +860,13 @@ class OverlayController(
             val prior = app.glossaryRepository.confirmedMap(ch.bookId)
             val cands = app.translationService.extractGlossary(
                 all, profile, prior, book?.promptNote, stableKnown = prior,
+                needGender = app.glossaryRepository.needGender(ch.bookId),
             ) { k, n -> _status.update { it.copy(extractStep = k, extractTotal = n) } }
-            if (cands.isEmpty()) return 0
-            val now = System.currentTimeMillis()
-            app.glossaryRepository.autoAdoptAsConfirmed(
-                ch.bookId,
-                cands.map { GlossaryEntity(ch.bookId, it.term, it.zh, "", true, it.type, now) },
-            )
-            DebugLog.i("overlay", "名詞抽取：既有 ${prior.size} 詞，新增 ${cands.size} 詞")
+            val (added, filled) = app.glossaryRepository.adoptCandidates(ch.bookId, cands)
+            DebugLog.i("overlay", "名詞抽取：既有 ${prior.size} 詞，新增 $added 詞、補性別 $filled 人")
             // AI 抽的詞直接當正式譯名用：要讓讀者知道，譯名怪怪的時才知道去名詞表改
-            _status.update { it.copy(notice = "已自動把 ${cands.size} 個新名詞加進名詞表；譯名不對可以在名詞表修改。") }
-            return cands.size
+            if (added > 0) _status.update { it.copy(notice = "已自動把 $added 個新名詞加進名詞表；譯名不對可以在名詞表修改。") }
+            return added to filled
         } finally {
             _status.update { it.copy(extractingGlossary = false, extractStep = 0, extractTotal = 0) }
         }
@@ -881,13 +876,15 @@ class OverlayController(
     suspend fun extractGlossaryNow(): String {
         val ch = chapterOf(topUrl) ?: return "這一頁不是可疊翻的章節頁"
         if (app.aiProfileStore.selected == null) return "尚未設定 AI 翻譯服務"
-        return when (val n = runCatching { extractGlossary(ch, force = true) }.getOrElse {
+        val (added, filled) = runCatching { extractGlossary(ch, force = true) }.getOrElse {
             if (it is CancellationException) throw it
             return "名詞抽取失敗：${it.message?.take(80)}"
-        }) {
-            null -> "這一頁還沒找到正文"
-            0 -> "沒有找到新的專有名詞"
-            else -> "已加入 $n 個名詞到名詞表"
+        } ?: return "這一頁還沒找到正文"
+        return when {
+            added > 0 && filled > 0 -> "已加入 $added 個名詞到名詞表，並補上 $filled 個人名的性別"
+            added > 0 -> "已加入 $added 個名詞到名詞表"
+            filled > 0 -> "已補上 $filled 個人名的性別"
+            else -> "沒有找到新的專有名詞"
         }
     }
 
