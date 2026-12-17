@@ -86,9 +86,13 @@ private fun AiProfile.thinkingParam(): TranslationService.ThinkingConfig? =
  * OpenAI 式關思考參數 `"reasoning_effort":"none"`：Groq qwen3 系預設 thinking、`<think>` 吐在 content
  * 把 max_tokens 吃光（2026-07-19 評比實錄）；gpt-6-luna 不關思考就只收 temperature=1。
  * 不支援此參數的模型（gpt-4o-mini 等）由 [TranslationService.postChatAdaptive] 拿掉重試。
+ * Gemini 4 的思考關不掉，不指定會用預設的 medium／high（思考也照輸出計費），一律送最低的 low。
  */
-private fun AiProfile.reasoningEffortParam(): String? =
-    if (disableThinking && usesReasoningEffort) "none" else null
+internal fun AiProfile.reasoningEffortParam(): String? = when {
+    baseUrl.contains("generativelanguage.googleapis.com", ignoreCase = true) && model.contains("gemini-4", ignoreCase = true) -> "low"
+    disableThinking && usesReasoningEffort -> "none"
+    else -> null
+}
 
 private val OPTIONAL_PARAMS = listOf("temperature", "reasoning_effort", "thinking")
 

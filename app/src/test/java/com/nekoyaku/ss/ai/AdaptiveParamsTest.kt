@@ -47,4 +47,16 @@ class AdaptiveParamsTest {
         assertEquals(true, p("https://api.groq.com/openai/v1").usesReasoningEffort)
         assertEquals(false, p("https://api.deepseek.com/v1").usesReasoningEffort)
     }
+
+    /** 0.2.7：Gemini 4 的思考關不掉，不指定就用預設的 medium／high（照輸出計費）→ 有沒有勾關閉思考都送 low。 */
+    @Test
+    fun gemini4AlwaysAsksForLowThinking() {
+        fun effort(url: String, model: String, off: Boolean) = AiProfile("x", "x", url, "k", model, disableThinking = off).reasoningEffortParam()
+        val gemini = "https://generativelanguage.googleapis.com/v1beta/openai"
+        assertEquals("low", effort(gemini, "gemini-4-hydrogen", false))
+        assertEquals("low", effort(gemini, "models/gemini-4-carbon", true))
+        assertEquals("none", effort(gemini, "gemini-2.5-flash", true))
+        assertNull(effort(gemini, "gemini-2.5-flash", false))
+        assertNull(effort("https://api.deepseek.com/v1", "deepseek-v4-pro", true))
+    }
 }
