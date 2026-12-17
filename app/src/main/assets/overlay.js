@@ -266,11 +266,16 @@
     var total = 0;
     contentBases.forEach(function (root) {
       var ls = leaves(root);
-      if (ls.length < cfg.minParas) return;
-      if (!paged && ls.length) detectPaged(ls[0]);
+      var text = ls.length >= cfg.minParas;
+      // 插圖不看段落數門檻：kakaopage 一個 EPUB 檔一個區段，怪談 64화 的特效文字圖就自己一個檔、一段文字都沒有
+      var imgs = cfg.images ? images(root) : [];
+      if (!text && !imgs.length) return;
       watch(root.nodeType === 11 ? root : (root.ownerDocument || document).body || root);
-      ls.forEach(function (el) { total++; consider(el); });
-      if (cfg.images) images(root).forEach(considerImg);
+      if (text) {
+        if (!paged) detectPaged(ls[0]);
+        ls.forEach(function (el) { total++; consider(el); });
+      }
+      imgs.forEach(considerImg);
     });
     if (total > 0 && reportedHref !== location.href) {
       reportedHref = location.href;
